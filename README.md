@@ -1,4 +1,10 @@
-# LARP
+# LARP (Lightweight Articulated Robotic Propulsor)
+
+LARP is an environmental robotics prototype inspired by NASA JPL’s Exobiology Extant Life Surveyor (EELS). Its two cylindrical modules have rotating screw shells with opposite thread directions for propulsion. A servo bends the joint between them to steer.
+
+An operator can drive LARP with the keyboard while watching its forward-facing camera, or give it a goal such as “move forward until you see a red STOP marker.” In autonomous mode, Qwen runs locally on the Mac, examines a camera frame, and selects a short movement or a stop. The Mac sends each validated command over USB to a Raspberry Pi Pico 2 WH, which controls the three servos.
+
+## Software layout
 
 Run one desktop application. `main.py` draws the camera view and handles the keyboard. `robot.py` reads the camera, asks local Qwen for a decision, and sends bounded commands over USB. `pico/main.py` validates commands and drives the servos. The app imports the Pico validator for simulation, so keep the folder together.
 
