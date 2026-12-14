@@ -16,7 +16,10 @@ from pico.main import Endpoint, MAX_ANGLE, MAX_SPEED
 now = time.monotonic
 MODEL = "qwen3-vl:4b-instruct"
 SYSTEM_PROMPT = """Translate the operator's request into exactly one tabletop robot command.
-A command is one short step, never a sequence. Use FORWARD for an explicit
+A command is one short step, never a sequence. The controller repeats this
+process with a fresh camera frame after each step. Choose the next step toward
+the same mission objective; do not assume the mission is complete just because
+a previous step was executed. Use FORWARD for an explicit
 forward request even with a blurry picture. Blur alone does not cancel a
 direct command. LEFT and RIGHT are forward bends only if steering is enabled.
 Use the image to evaluate visual conditions. STOP for a visible obstacle,
@@ -223,7 +226,7 @@ class Controller:
             if self.cancel.is_set():
                 return
             if objective is not None:
-                self.one_command(pico, objective)
+                self.autonomous(pico, objective)
                 return
             pico.send("arm", steer=bool(self.profile[2]))
             self.centered = bool(self.profile[2])
@@ -293,56 +296,94 @@ class Controller:
             raise ValueError(f"Qwen decision timed out at {limit}s. Frame discarded.")
         return frame
 
-    def one_command(self, pico, objective):
+    def autonomous(self, pico, objective):
+        """Repeat short, independently validated steps until STOP or a safety limit."""
         if self.port is not None and not self.camera.live_source:
             raise ValueError("Select a live camera for USB vision")
-        stamp, img = self.check_frame()
-        direct = objective.strip().casefold() == "demo forward"
-        source = "Operator preset" if direct else "Qwen"
-        if direct:
-            action = "FORWARD"
-        else:
-            result = queue.Queue(1)
-            self.status = "Qwen • Pico disarmed"
-            self.inference = worker(self.decide, img, objective, result)
-            while not self.cancel.wait(.06):
-                self.check_frame(None, stamp)
-                self.decision = f"Reading prompt • {now()-stamp:.1f}s"
-                if not result.empty():
-                    break
-            if self.cancel.is_set():
+        if not objective.strip():
+            raise ValueError("Enter a mission objective")
+        # Keep the old demo wording, but never bypass the model.
+        if objective.strip().casefold() == "demo forward":
+            objective = "Move forward."
+        deadline = now() + 150
+        self.history.put("Autonomous mission started")
+        step = 0
+        while not self.cancel.is_set():
+            step += 1
+            self.history.put(f"Autonomous step {step}")
+            if not self.one_command(pico, objective, deadline):
                 return
-            action = result.get_nowait()
-            if isinstance(action, Exception):
-                raise action
+            # Wait for a frame captured AFTER the previous pulse and disarm.
+            stopped_at = now()
+            while not self.cancel.is_set():
+                stamp, _ = self.check_frame(deadline)
+                if stamp > stopped_at:
+                    break
+                self.cancel.wait(.03)
+
+    def one_command(self, pico, objective, deadline=None):
+        """Return True for a completed movement pulse, False for STOP/cancel."""
+        stamp, img = self.check_frame(deadline)
         if self.cancel.is_set():
-            return
-        self.decision = f"{source} • {action}"
+            return False
+        result = queue.Queue(1)
+        self.status = "Qwen • Pico disarmed"
+        self.inference = worker(self.decide, img, objective, result)
+        while not self.cancel.wait(.06):
+            self.check_frame(deadline, stamp)
+            self.decision = f"Reading prompt • {now()-stamp:.1f}s"
+            if not result.empty():
+                break
+        if self.cancel.is_set():
+            return False
+        action = result.get_nowait()
+        if isinstance(action, Exception):
+            raise action
+        self.check_frame(deadline, stamp)
+        self.decision = f"Qwen • {action}"
         self.history.put(self.decision)
         if action == "STOP":
             pico.send("stop")
-            self.status = "STOP • disarmed"
-            return
+            self.status = "Qwen • STOP • disarmed"
+            return False
         f, r, steer = self.profile
         if action not in MOVES or (action != "FORWARD" and not steer):
             raise ValueError("Unsupported command or steering disabled")
         angle = {"LEFT":1, "RIGHT":-1}.get(action,0)*steer*self.bend
         pico.send("ping")
-        _, latest = self.check_frame(None,stamp)
-        if not direct and cv2.absdiff(cv2.resize(img,(64,48)),cv2.resize(latest,(64,48))).mean() > 16:
+        _, latest = self.check_frame(deadline, stamp)
+        if cv2.absdiff(cv2.resize(img,(64,48)),cv2.resize(latest,(64,48))).mean() > 16:
             raise ValueError("Scene changed during inference. Submit again.")
         if self.cancel.is_set():
-            return
-        pico.send("arm",steer=bool(angle))
+            return False
+        pico.send("arm", steer=bool(angle))
         self.centered = bool(angle)
-        self.check_frame(None,stamp)
-        self.move(pico, f*self.speed, r*self.speed, angle, 240, source)
+        try:
+            self.check_frame(deadline, stamp)
+            if self.cancel.is_set():
+                return False
+            self.move(pico, f*self.speed, r*self.speed, angle, 240, "Qwen")
+            self.history.put(self.status)
+            # Keep checking the camera, GUI heartbeat and mission deadline
+            # while the bounded firmware pulse is active.
+            pulse_end = now() + .24
+            while not self.cancel.is_set():
+                remaining = pulse_end - now()
+                if remaining <= 0:
+                    break
+                self.check_frame(deadline)
+                self.cancel.wait(min(.03, remaining))
+        finally:
+            # Never leave the motors armed while Qwen processes the next image.
+            pico.send("stop")
+            pico.send("lock")
+            self.command = (0, 0, 0, 0)
+            self.centered = False
         if self.cancel.is_set():
-            return
+            return False
+        self.status = f"Qwen • {action} pulse finished • disarmed"
         self.history.put(self.status)
-        self.cancel.wait(.24)
-        pico.send("stop")
-        self.status = f"{source} • {action} pulse finished • stopped"
+        return True
 
     def decide(self, img, objective, result):
         try:
