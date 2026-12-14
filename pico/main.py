@@ -1,14 +1,12 @@
-"""LARP RP2350 firmware. Endpoint also runs unchanged in the desktop simulator."""
+"""LARP Pico firmware. Endpoint also runs unchanged in the desktop simulator."""
 import time
 import json
 
-# Index order: front speed, rear speed, articulation position.
-NEUTRAL_US = (1500, 1500, 1500)
-DIRECTION = (1, -1, 1)
-SPEED_SPAN_US = (350, 350)
-STEER_US_PER_DEG = 9
-MAX_ANGLE = 22
-MAX_SPEED = 0.60
+# Internal order is front, rear, steering. All commands are signed offsets in us.
+PINS = (4, 2, 3)
+NEUTRAL_US = (1450, 1500, 1500)
+MAX_ANGLE = 150
+MAX_SPEED = 100
 MAX_MS = 350
 WATCHDOG_MS = 650
 TOKEN_MS = 450
@@ -40,7 +38,7 @@ class Endpoint:
 
     def stop(self):
         self.duration = 0
-        self.output(0, 0, 0)
+        self.output(0, 0, 0 if self.armed and self.steer else None)
 
     def lock(self):
         self.armed = False
@@ -68,23 +66,29 @@ class Endpoint:
                 if (type(msg["token"]) is not int or self.token == 0 or msg["token"] != self.token
                         or elapsed(now, self.last_rx) >= TOKEN_MS):
                     raise ValueError("expired permit")
+            if op == "arm":
+                fields.add("steer")
             if op == "move":
-                fields.update(("front", "rear", "steering", "duration_ms"))
+                for field in ("front", "rear", "steering", "duration_ms"):
+                    fields.add(field)
             if set(msg) != fields:
                 raise ValueError("unexpected fields")
             if op == "lock":
                 self.lock()
             elif op == "arm":
-                self.stop()
+                if type(msg["steer"]) is not bool:
+                    raise ValueError("Bad steering mode")
+                self.steer = msg["steer"]
                 self.armed = True
+                self.stop()
             elif op == "move":
                 f, r, a, d = (msg[k] for k in ("front", "rear", "steering", "duration_ms"))
-                if (not self.armed or not numeric(f, -MAX_SPEED, MAX_SPEED)
+                if (not self.armed or (a and not self.steer) or not numeric(f, -MAX_SPEED, MAX_SPEED)
                         or not numeric(r, -MAX_SPEED, MAX_SPEED)
                         or not numeric(a, -MAX_ANGLE, MAX_ANGLE)
                         or type(d) is not int or not 1 <= d <= MAX_MS):
                     raise ValueError("disarmed or command outside limits")
-                self.output(f, r, a)
+                self.output(f, r, a if self.steer else None)
                 self.started, self.duration = now, d
             elif op == "stop":
                 self.stop()
@@ -138,7 +142,7 @@ def serve_usb(input_stream, output_stream, output):
                 if msg == {"op": "hello", "id": 0}:
                     endpoint = Endpoint(output)
                     session = incoming
-                    ack = {"id": 0, "ok": True, "armed": False, "protocol": "LARP-USB-1"}
+                    ack = {"id": 0, "ok": True, "armed": False, "protocol": "EELS-2"}
                 elif session == incoming:
                     ack = endpoint.receive(msg)
                 else:
@@ -156,18 +160,20 @@ def serve_usb(input_stream, output_stream, output):
         endpoint.lock()
 
 
+def pulses(front, rear, steering):
+    return (NEUTRAL_US[0] + front, NEUTRAL_US[1] + rear, NEUTRAL_US[2] + steering if steering is not None else 0)
+
+
 def boot():
     import machine
     pwm = [machine.PWM(machine.Pin(pin), freq=50, duty_ns=us * 1000)
-           for pin, us in enumerate(NEUTRAL_US)]
+           for pin, us in zip(PINS, pulses(0, 0, None))]
 
     def output(front, rear, angle):
-        offsets = (front * SPEED_SPAN_US[0], rear * SPEED_SPAN_US[1], angle * STEER_US_PER_DEG)
-        for channel, neutral, direction, offset in zip(pwm, NEUTRAL_US, DIRECTION, offsets):
-            pulse = int(neutral + direction * offset)
-            channel.duty_ns(max(1000, min(2000, pulse)) * 1000)
+        for channel, us in zip(pwm, pulses(front, rear, angle)):
+            channel.duty_ns(int(us) * 1000)
 
-    output(0, 0, 0)
+    output(0, 0, None)
     import sys
     while True:
         serve_usb(sys.stdin, sys.stdout, output)
